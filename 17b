@@ -1,0 +1,497 @@
+import { useState, useEffect } from "react";
+
+const STATUSES = ["Applied", "Phone Screen", "Technical", "Onsite", "Offer", "Rejected"];
+
+const STATUS_COLORS = {
+  Applied: { bg: "#1e3a5f", text: "#60a5fa", dot: "#3b82f6" },
+  "Phone Screen": { bg: "#1e3a2f", text: "#34d399", dot: "#10b981" },
+  Technical: { bg: "#2d2a1e", text: "#fbbf24", dot: "#f59e0b" },
+  Onsite: { bg: "#2a1e3a", text: "#c084fc", dot: "#a855f7" },
+  Offer: { bg: "#1a3a2a", text: "#4ade80", dot: "#22c55e" },
+  Rejected: { bg: "#3a1e1e", text: "#f87171", dot: "#ef4444" },
+};
+
+const SQL_SCHEMA = `-- =============================================
+-- JOB APPLICATIONS DATABASE SCHEMA
+-- =============================================
+
+CREATE TABLE companies (
+  id          SERIAL PRIMARY KEY,
+  name        VARCHAR(120) NOT NULL,
+  website     VARCHAR(255),
+  industry    VARCHAR(80),
+  size        VARCHAR(40),   -- e.g. 'Startup', '50-200', '1000+'
+  created_at  TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE jobs (
+  id              SERIAL PRIMARY KEY,
+  company_id      INT REFERENCES companies(id) ON DELETE CASCADE,
+  title           VARCHAR(120) NOT NULL,
+  location        VARCHAR(120),
+  remote_type     VARCHAR(20) CHECK (remote_type IN ('remote','hybrid','onsite')),
+  salary_min      INT,
+  salary_max      INT,
+  description     TEXT,
+  job_url         VARCHAR(255),
+  created_at      TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE applications (
+  id              SERIAL PRIMARY KEY,
+  job_id          INT REFERENCES jobs(id) ON DELETE CASCADE,
+  status          VARCHAR(20) CHECK (status IN (
+                    'Applied','Phone Screen','Technical',
+                    'Onsite','Offer','Rejected'
+                  )) DEFAULT 'Applied',
+  applied_date    DATE NOT NULL DEFAULT CURRENT_DATE,
+  notes           TEXT,
+  resume_version  VARCHAR(60),
+  referral        BOOLEAN DEFAULT FALSE,
+  updated_at      TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE contacts (
+  id              SERIAL PRIMARY KEY,
+  company_id      INT REFERENCES companies(id) ON DELETE CASCADE,
+  name            VARCHAR(100) NOT NULL,
+  title           VARCHAR(100),
+  email           VARCHAR(150),
+  linkedin_url    VARCHAR(255),
+  notes           TEXT
+);
+
+CREATE TABLE interviews (
+  id              SERIAL PRIMARY KEY,
+  application_id  INT REFERENCES applications(id) ON DELETE CASCADE,
+  interview_type  VARCHAR(40),  -- 'behavioral','system design','coding','culture'
+  scheduled_at    TIMESTAMP,
+  duration_mins   INT,
+  interviewer     VARCHAR(100),
+  outcome         VARCHAR(20),  -- 'pass','fail','pending'
+  notes           TEXT
+);
+
+-- =============================================
+-- USEFUL QUERIES
+-- =============================================
+
+-- Active pipeline by status
+SELECT status, COUNT(*) AS count
+FROM applications
+GROUP BY status
+ORDER BY count DESC;
+
+-- All active applications with company info
+SELECT a.id, c.name AS company, j.title, a.status,
+       a.applied_date, j.remote_type,
+       j.salary_min, j.salary_max
+FROM applications a
+JOIN jobs j ON j.id = a.job_id
+JOIN companies c ON c.id = j.company_id
+WHERE a.status NOT IN ('Offer','Rejected')
+ORDER BY a.applied_date DESC;
+
+-- Response rate (applications that got any response)
+SELECT
+  ROUND(100.0 * COUNT(CASE WHEN status != 'Applied' THEN 1 END)
+        / NULLIF(COUNT(*), 0), 1) AS response_rate_pct
+FROM applications;
+
+-- Upcoming interviews
+SELECT i.scheduled_at, c.name AS company, j.title,
+       i.interview_type, i.interviewer
+FROM interviews i
+JOIN applications a ON a.id = i.application_id
+JOIN jobs j ON j.id = a.job_id
+JOIN companies c ON c.id = j.company_id
+WHERE i.scheduled_at > NOW()
+ORDER BY i.scheduled_at;`;
+
+const MOCK_JOBS = [
+  { id: 1, company: "Stripe", title: "Senior React Engineer", location: "Remote", status: "Technical", date: "2026-04-28", salary: "$160k–$200k", tech: ["React", "TypeScript", "GraphQL"] },
+  { id: 2, company: "Vercel", title: "Frontend Engineer", location: "Remote", status: "Onsite", date: "2026-04-20", salary: "$140k–$175k", tech: ["React", "Next.js", "SQL"] },
+  { id: 3, company: "Linear", title: "React Developer", location: "Hybrid – SF", status: "Phone Screen", date: "2026-05-02", salary: "$130k–$165k", tech: ["React", "TypeScript"] },
+  { id: 4, company: "Notion", title: "Software Engineer, Frontend", location: "NYC", status: "Applied", date: "2026-05-08", salary: "$145k–$185k", tech: ["React", "SQL", "Node.js"] },
+  { id: 5, company: "PlanetScale", title: "Full-Stack Engineer", location: "Remote", status: "Offer", date: "2026-04-10", salary: "$155k–$195k", tech: ["React", "MySQL", "Golang"] },
+  { id: 6, company: "Figma", title: "Senior Frontend Dev", location: "SF", status: "Rejected", date: "2026-04-05", salary: "$150k–$190k", tech: ["React", "WebGL", "TypeScript"] },
+];
+
+const TIPS = [
+  { icon: "⚛️", cat: "React", tip: "Highlight real-world performance wins — lazy loading, memoization, bundle size reductions with specific % numbers." },
+  { icon: "🗄️", cat: "SQL", tip: "Know query optimization cold: EXPLAIN ANALYZE, index strategy, N+1 problems, and when to denormalize." },
+  { icon: "📋", cat: "Resume", tip: "Lead every bullet with a strong verb + metric: 'Reduced TTI by 40% by migrating to RSC and streaming SSR.'" },
+  { icon: "🧪", cat: "Interview", tip: "For take-homes, add a README with your SQL schema, component tree rationale, and trade-offs you considered." },
+  { icon: "🔗", cat: "Portfolio", tip: "A live app with visible SQL queries (e.g., a query inspector tab) signals strong full-stack depth to interviewers." },
+  { icon: "💬", cat: "Networking", tip: "On LinkedIn, comment with genuine technical insight on engineers' posts at target companies — before you apply." },
+];
+
+export default function JobTracker() {
+  const [activeTab, setActiveTab] = useState("pipeline");
+  const [filterStatus, setFilterStatus] = useState("All");
+  const [showSQL, setShowSQL] = useState(false);
+  const [sqlCopied, setSqlCopied] = useState(false);
+  const [selectedJob, setSelectedJob] = useState(null);
+  const [jobs, setJobs] = useState(MOCK_JOBS);
+  const [showAdd, setShowAdd] = useState(false);
+  const [newJob, setNewJob] = useState({ company: "", title: "", location: "", status: "Applied", salary: "", tech: "" });
+
+  const filtered = filterStatus === "All" ? jobs : jobs.filter(j => j.status === filterStatus);
+
+  const stats = STATUSES.reduce((acc, s) => {
+    acc[s] = jobs.filter(j => j.status === s).length;
+    return acc;
+  }, {});
+
+  const copySQL = () => {
+    navigator.clipboard.writeText(SQL_SCHEMA);
+    setSqlCopied(true);
+    setTimeout(() => setSqlCopied(false), 2000);
+  };
+
+  const addJob = () => {
+    if (!newJob.company || !newJob.title) return;
+    const entry = {
+      id: jobs.length + 1,
+      company: newJob.company,
+      title: newJob.title,
+      location: newJob.location || "Remote",
+      status: newJob.status,
+      date: new Date().toISOString().split("T")[0],
+      salary: newJob.salary || "—",
+      tech: newJob.tech ? newJob.tech.split(",").map(t => t.trim()) : [],
+    };
+    setJobs([entry, ...jobs]);
+    setNewJob({ company: "", title: "", location: "", status: "Applied", salary: "", tech: "" });
+    setShowAdd(false);
+  };
+
+  return (
+    <div style={{
+      minHeight: "100vh",
+      background: "#0a0e1a",
+      color: "#e2e8f0",
+      fontFamily: "'DM Mono', 'Fira Code', 'Courier New', monospace",
+      padding: "0",
+    }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@300;400;500&family=Syne:wght@700;800&display=swap');
+        * { box-sizing: border-box; }
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-track { background: #0a0e1a; }
+        ::-webkit-scrollbar-thumb { background: #1e2d40; border-radius: 2px; }
+        .job-row:hover { background: #111827 !important; cursor: pointer; }
+        .tab-btn:hover { color: #60a5fa; }
+        .stat-card { transition: transform 0.15s ease; }
+        .stat-card:hover { transform: translateY(-2px); }
+        .tip-card:hover { border-color: #3b82f6 !important; }
+        input, select, textarea {
+          background: #111827;
+          border: 1px solid #1e2d40;
+          color: #e2e8f0;
+          padding: 8px 12px;
+          border-radius: 6px;
+          font-family: inherit;
+          font-size: 13px;
+          outline: none;
+          width: 100%;
+        }
+        input:focus, select:focus, textarea:focus {
+          border-color: #3b82f6;
+        }
+        .copy-btn:hover { background: #1e3a5f !important; }
+        pre { font-family: 'DM Mono', 'Fira Code', monospace; }
+      `}</style>
+
+      {/* Header */}
+      <div style={{
+        borderBottom: "1px solid #1e2d40",
+        padding: "20px 32px",
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "center",
+        background: "#0d1120",
+      }}>
+        <div>
+          <div style={{ fontFamily: "'Syne', sans-serif", fontSize: "22px", fontWeight: 800, letterSpacing: "-0.5px", color: "#fff" }}>
+            job<span style={{ color: "#3b82f6" }}>_</span>tracker
+          </div>
+          <div style={{ fontSize: "11px", color: "#475569", marginTop: "2px" }}>React × SQL — career pipeline</div>
+        </div>
+        <div style={{ display: "flex", gap: "8px" }}>
+          {["pipeline", "sql schema", "tips"].map(tab => (
+            <button key={tab} className="tab-btn" onClick={() => setActiveTab(tab)} style={{
+              background: activeTab === tab ? "#1e2d40" : "transparent",
+              border: "1px solid",
+              borderColor: activeTab === tab ? "#3b82f6" : "#1e2d40",
+              color: activeTab === tab ? "#60a5fa" : "#475569",
+              padding: "6px 14px",
+              borderRadius: "6px",
+              fontSize: "12px",
+              cursor: "pointer",
+              fontFamily: "inherit",
+              transition: "all 0.15s",
+            }}>
+              {tab}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{ padding: "28px 32px", maxWidth: "1100px", margin: "0 auto" }}>
+
+        {/* PIPELINE TAB */}
+        {activeTab === "pipeline" && (
+          <div>
+            {/* Stats row */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: "10px", marginBottom: "28px" }}>
+              {STATUSES.map(s => (
+                <div key={s} className="stat-card" onClick={() => setFilterStatus(filterStatus === s ? "All" : s)} style={{
+                  background: filterStatus === s ? STATUS_COLORS[s].bg : "#0d1120",
+                  border: `1px solid ${filterStatus === s ? STATUS_COLORS[s].dot : "#1e2d40"}`,
+                  borderRadius: "8px",
+                  padding: "14px 12px",
+                  cursor: "pointer",
+                  textAlign: "center",
+                }}>
+                  <div style={{ fontSize: "22px", fontWeight: 500, color: STATUS_COLORS[s].dot, fontFamily: "'Syne', sans-serif" }}>
+                    {stats[s] || 0}
+                  </div>
+                  <div style={{ fontSize: "10px", color: "#64748b", marginTop: "4px", letterSpacing: "0.05em" }}>
+                    {s.toUpperCase()}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Toolbar */}
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
+              <div style={{ fontSize: "12px", color: "#475569" }}>
+                {filterStatus !== "All" ? `Showing: ${filterStatus}` : `All applications`} ({filtered.length})
+              </div>
+              <button onClick={() => setShowAdd(!showAdd)} style={{
+                background: "#1e3a5f",
+                border: "1px solid #3b82f6",
+                color: "#60a5fa",
+                padding: "7px 16px",
+                borderRadius: "6px",
+                fontSize: "12px",
+                cursor: "pointer",
+                fontFamily: "inherit",
+              }}>
+                + Add Application
+              </button>
+            </div>
+
+            {/* Add form */}
+            {showAdd && (
+              <div style={{ background: "#0d1120", border: "1px solid #1e2d40", borderRadius: "10px", padding: "20px", marginBottom: "20px" }}>
+                <div style={{ fontSize: "12px", color: "#60a5fa", marginBottom: "14px" }}>NEW APPLICATION</div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px", marginBottom: "10px" }}>
+                  <div><div style={{ fontSize: "11px", color: "#475569", marginBottom: "4px" }}>COMPANY *</div>
+                    <input value={newJob.company} onChange={e => setNewJob({ ...newJob, company: e.target.value })} placeholder="e.g. Stripe" /></div>
+                  <div><div style={{ fontSize: "11px", color: "#475569", marginBottom: "4px" }}>JOB TITLE *</div>
+                    <input value={newJob.title} onChange={e => setNewJob({ ...newJob, title: e.target.value })} placeholder="e.g. Senior React Engineer" /></div>
+                  <div><div style={{ fontSize: "11px", color: "#475569", marginBottom: "4px" }}>LOCATION</div>
+                    <input value={newJob.location} onChange={e => setNewJob({ ...newJob, location: e.target.value })} placeholder="Remote / NYC / etc." /></div>
+                  <div><div style={{ fontSize: "11px", color: "#475569", marginBottom: "4px" }}>STATUS</div>
+                    <select value={newJob.status} onChange={e => setNewJob({ ...newJob, status: e.target.value })}>
+                      {STATUSES.map(s => <option key={s}>{s}</option>)}
+                    </select></div>
+                  <div><div style={{ fontSize: "11px", color: "#475569", marginBottom: "4px" }}>SALARY RANGE</div>
+                    <input value={newJob.salary} onChange={e => setNewJob({ ...newJob, salary: e.target.value })} placeholder="e.g. $140k–$180k" /></div>
+                  <div><div style={{ fontSize: "11px", color: "#475569", marginBottom: "4px" }}>TECH STACK (comma-sep)</div>
+                    <input value={newJob.tech} onChange={e => setNewJob({ ...newJob, tech: e.target.value })} placeholder="React, TypeScript, SQL" /></div>
+                </div>
+                <div style={{ display: "flex", gap: "8px" }}>
+                  <button onClick={addJob} style={{ background: "#1e3a5f", border: "1px solid #3b82f6", color: "#60a5fa", padding: "7px 20px", borderRadius: "6px", fontSize: "12px", cursor: "pointer", fontFamily: "inherit" }}>Save</button>
+                  <button onClick={() => setShowAdd(false)} style={{ background: "transparent", border: "1px solid #1e2d40", color: "#475569", padding: "7px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer", fontFamily: "inherit" }}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {/* Table */}
+            <div style={{ background: "#0d1120", border: "1px solid #1e2d40", borderRadius: "10px", overflow: "hidden" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr style={{ borderBottom: "1px solid #1e2d40" }}>
+                    {["Company", "Role", "Location", "Status", "Applied", "Salary", "Stack"].map(h => (
+                      <th key={h} style={{ padding: "12px 16px", textAlign: "left", fontSize: "10px", color: "#475569", letterSpacing: "0.08em", fontWeight: 500 }}>{h.toUpperCase()}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((job, i) => (
+                    <tr key={job.id} className="job-row" onClick={() => setSelectedJob(selectedJob?.id === job.id ? null : job)}
+                      style={{ borderBottom: i < filtered.length - 1 ? "1px solid #111827" : "none", background: selectedJob?.id === job.id ? "#111827" : "transparent", transition: "background 0.1s" }}>
+                      <td style={{ padding: "13px 16px", fontSize: "13px", fontWeight: 500, color: "#f1f5f9" }}>{job.company}</td>
+                      <td style={{ padding: "13px 16px", fontSize: "12px", color: "#94a3b8" }}>{job.title}</td>
+                      <td style={{ padding: "13px 16px", fontSize: "12px", color: "#64748b" }}>{job.location}</td>
+                      <td style={{ padding: "13px 16px" }}>
+                        <span style={{
+                          background: STATUS_COLORS[job.status].bg,
+                          color: STATUS_COLORS[job.status].text,
+                          padding: "3px 10px",
+                          borderRadius: "4px",
+                          fontSize: "11px",
+                          letterSpacing: "0.04em",
+                        }}>{job.status}</span>
+                      </td>
+                      <td style={{ padding: "13px 16px", fontSize: "11px", color: "#64748b" }}>{job.date}</td>
+                      <td style={{ padding: "13px 16px", fontSize: "12px", color: "#94a3b8" }}>{job.salary}</td>
+                      <td style={{ padding: "13px 16px" }}>
+                        <div style={{ display: "flex", gap: "5px", flexWrap: "wrap" }}>
+                          {job.tech.map(t => (
+                            <span key={t} style={{ background: "#111827", border: "1px solid #1e2d40", color: "#94a3b8", padding: "2px 8px", borderRadius: "3px", fontSize: "10px" }}>{t}</span>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {filtered.length === 0 && (
+                <div style={{ padding: "40px", textAlign: "center", color: "#475569", fontSize: "13px" }}>No applications for this filter.</div>
+              )}
+            </div>
+
+            {/* Funnel visualization */}
+            <div style={{ marginTop: "28px", background: "#0d1120", border: "1px solid #1e2d40", borderRadius: "10px", padding: "20px" }}>
+              <div style={{ fontSize: "11px", color: "#475569", letterSpacing: "0.08em", marginBottom: "16px" }}>PIPELINE FUNNEL</div>
+              {STATUSES.map(s => {
+                const count = stats[s] || 0;
+                const pct = jobs.length > 0 ? (count / jobs.length) * 100 : 0;
+                return (
+                  <div key={s} style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "8px" }}>
+                    <div style={{ width: "90px", fontSize: "11px", color: "#64748b", textAlign: "right" }}>{s}</div>
+                    <div style={{ flex: 1, background: "#111827", borderRadius: "3px", height: "8px", overflow: "hidden" }}>
+                      <div style={{ width: `${pct}%`, background: STATUS_COLORS[s].dot, height: "100%", borderRadius: "3px", transition: "width 0.5s ease" }} />
+                    </div>
+                    <div style={{ width: "24px", fontSize: "11px", color: STATUS_COLORS[s].dot }}>{count}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* SQL SCHEMA TAB */}
+        {activeTab === "sql schema" && (
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "20px" }}>
+              <div>
+                <div style={{ fontFamily: "'Syne', sans-serif", fontSize: "18px", fontWeight: 800, color: "#fff" }}>Database Schema</div>
+                <div style={{ fontSize: "12px", color: "#475569", marginTop: "4px" }}>PostgreSQL — production-ready for a job tracker app</div>
+              </div>
+              <button className="copy-btn" onClick={copySQL} style={{
+                background: sqlCopied ? "#1e3a2f" : "#111827",
+                border: `1px solid ${sqlCopied ? "#22c55e" : "#1e2d40"}`,
+                color: sqlCopied ? "#4ade80" : "#94a3b8",
+                padding: "8px 18px",
+                borderRadius: "6px",
+                fontSize: "12px",
+                cursor: "pointer",
+                fontFamily: "inherit",
+                transition: "all 0.2s",
+              }}>
+                {sqlCopied ? "✓ Copied!" : "Copy SQL"}
+              </button>
+            </div>
+
+            {/* Table diagram */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "10px", marginBottom: "24px" }}>
+              {[
+                { name: "companies", fields: ["id", "name", "website", "industry", "size"] },
+                { name: "jobs", fields: ["id", "company_id →", "title", "location", "remote_type", "salary_min/max"] },
+                { name: "applications", fields: ["id", "job_id →", "status", "applied_date", "notes", "referral"] },
+                { name: "contacts", fields: ["id", "company_id →", "name", "title", "email", "linkedin"] },
+                { name: "interviews", fields: ["id", "application_id →", "type", "scheduled_at", "outcome"] },
+              ].map(t => (
+                <div key={t.name} style={{ background: "#0d1120", border: "1px solid #1e2d40", borderRadius: "8px", overflow: "hidden" }}>
+                  <div style={{ background: "#111827", padding: "10px 14px", fontSize: "12px", color: "#60a5fa", fontWeight: 500, borderBottom: "1px solid #1e2d40" }}>
+                    {t.name}
+                  </div>
+                  {t.fields.map(f => (
+                    <div key={f} style={{ padding: "6px 14px", fontSize: "11px", color: f.includes("→") ? "#a855f7" : "#64748b", borderBottom: "1px solid #0a0e1a" }}>
+                      {f}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+
+            <pre style={{
+              background: "#0d1120",
+              border: "1px solid #1e2d40",
+              borderRadius: "10px",
+              padding: "24px",
+              fontSize: "12px",
+              lineHeight: "1.7",
+              color: "#94a3b8",
+              overflow: "auto",
+              maxHeight: "520px",
+            }}>
+              {SQL_SCHEMA.split("\n").map((line, i) => {
+                let color = "#94a3b8";
+                if (line.trim().startsWith("--")) color = "#475569";
+                else if (/^(CREATE|SELECT|FROM|JOIN|WHERE|GROUP|ORDER|INSERT|UPDATE|DELETE|ALTER)\b/.test(line.trim())) color = "#60a5fa";
+                else if (/\b(SERIAL|INT|VARCHAR|TEXT|BOOLEAN|TIMESTAMP|DATE|PRIMARY KEY|REFERENCES|DEFAULT|CHECK|NOT NULL|ON DELETE)\b/.test(line)) color = "#c084fc";
+                else if (/\b(id|name|company_id|job_id|application_id|status|title|email)\b/.test(line)) color = "#f1f5f9";
+                return <span key={i} style={{ color, display: "block" }}>{line || " "}</span>;
+              })}
+            </pre>
+          </div>
+        )}
+
+        {/* TIPS TAB */}
+        {activeTab === "tips" && (
+          <div>
+            <div style={{ fontFamily: "'Syne', sans-serif", fontSize: "18px", fontWeight: 800, color: "#fff", marginBottom: "6px" }}>Job Search Tips</div>
+            <div style={{ fontSize: "12px", color: "#475569", marginBottom: "24px" }}>Tactical advice for React + SQL engineers</div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px", marginBottom: "28px" }}>
+              {TIPS.map((tip, i) => (
+                <div key={i} className="tip-card" style={{
+                  background: "#0d1120",
+                  border: "1px solid #1e2d40",
+                  borderRadius: "10px",
+                  padding: "18px 20px",
+                  transition: "border-color 0.2s",
+                }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "10px" }}>
+                    <span style={{ fontSize: "18px" }}>{tip.icon}</span>
+                    <span style={{ fontSize: "10px", letterSpacing: "0.1em", color: "#3b82f6", fontWeight: 500 }}>{tip.cat.toUpperCase()}</span>
+                  </div>
+                  <p style={{ fontSize: "13px", color: "#94a3b8", lineHeight: "1.6", margin: 0 }}>{tip.tip}</p>
+                </div>
+              ))}
+            </div>
+
+            {/* React interview checklist */}
+            <div style={{ background: "#0d1120", border: "1px solid #1e2d40", borderRadius: "10px", padding: "22px" }}>
+              <div style={{ fontSize: "11px", color: "#60a5fa", letterSpacing: "0.08em", marginBottom: "16px" }}>REACT INTERVIEW CHECKLIST</div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                {[
+                  "useState / useReducer patterns", "useEffect cleanup & deps array",
+                  "useMemo vs useCallback", "Custom hooks architecture",
+                  "React.memo & render optimization", "Context vs external state (Zustand/Redux)",
+                  "Server Components vs Client Components", "Suspense & streaming SSR",
+                  "Error boundaries", "Code splitting & lazy()",
+                  "Virtual DOM reconciliation", "Concurrent Mode & transitions",
+                  "SQL: JOIN types (INNER/LEFT/FULL)", "SQL: Window functions (ROW_NUMBER, RANK)",
+                  "SQL: CTEs and subqueries", "SQL: Index strategy & EXPLAIN",
+                  "SQL: N+1 queries in React apps", "SQL: Transactions & ACID",
+                ].map((item, i) => (
+                  <div key={i} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "8px 0", borderBottom: "1px solid #111827" }}>
+                    <div style={{ width: "6px", height: "6px", background: i < 12 ? "#3b82f6" : "#a855f7", borderRadius: "50%", flexShrink: 0 }} />
+                    <span style={{ fontSize: "12px", color: "#94a3b8" }}>{item}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
